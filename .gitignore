@@ -1,0 +1,10 @@
+data/
+EKLAVYA/embed_input
+EKLAVYA/int2insn.map
+EKLAVYA/mapping_info.txt
+*.tar.gz
+*.pkl
+*.npy
+models/
+outputs/
+EKLAVYA/embed_train_input.txt
