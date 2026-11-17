@@ -9,15 +9,15 @@ the output: the embedding model and mapping between the integer to vectors
 import os
 import sys
 import argparse
-import tensorflow as tf
 import numpy as np
 import pickle
 import time
-from six.moves import xrange
+from collections import Counter
 
-# Tensorflow compatibility layer
-if hasattr(tf, 'compact') and hasattr(tf.compat, 'v1'):
-    tf.compat.v1.disable_eager_execution()
+# TensorFlow compatibility layer for 1.x graph execution in TF2 environment
+import tensorflow.compat.v1 as tf
+tf.disable_eager_execution()
+
 
 class Options(object):
     def __init__(self):
@@ -51,14 +51,14 @@ class TrainEmbed(object):
     def get_output_path(self, config):
         if os.path.isdir(config['output_dir']):
             cnt = 1
-            self.output_path = os.path.join(config['output_dir'], 'embed_%d.emb' % cnt)
-            while(os.path.exists(self.output_path)):
+            self.output_path = os.path.join(config['output_dir'], f'embed_{cnt}.emb')
+            while os.path.exists(self.output_path):
                 cnt += 1
-                self.output_path = os.path.join(config['output_dir'], 'embed_%d.emb' % cnt)
-            self.model_folder = os.path.join(config['output_dir'], 'model_%d' % cnt)
+                self.output_path = os.path.join(config['output_dir'], f'embed_{cnt}.emb')
+            self.model_folder = os.path.join(config['output_dir'], f'model_{cnt}')
             os.mkdir(self.model_folder)
         else:
-            error_str = '[ERROR] the output folder does not exist! ... %s' % config['output_dir']
+            error_str = f"[ERROR] the output folder does not exist! ... {config['output_dir']}"
             sys.exit(error_str)
 
     def load_vocab_and_build_graph(self):
@@ -74,7 +74,6 @@ class TrainEmbed(object):
             raise ValueError("[ERROR] Training data file is empty!")
 
         # Build vocabulary counts
-        from collections import Counter
         word_counts = Counter(words_list)
         
         # Filter by min_count
@@ -87,8 +86,8 @@ class TrainEmbed(object):
         opts.vocab_counts = np.array([word_counts.get(w, 0) for w in self._id2word], dtype=np.int32)
         opts.words_per_epoch = len(words_list)
 
-        print("Vocab size: ", opts.vocab_size - 1, " + UNK")
-        print("Words per epoch: ", opts.words_per_epoch)
+        print(f"Vocab size: {opts.vocab_size - 1} + UNK")
+        print(f"Words per epoch: {opts.words_per_epoch}")
 
         # Generate simple skip-gram training pairs from corpus
         print("[TrainEmbed] Generating skip-gram pairs...")
@@ -183,27 +182,29 @@ class TrainEmbed(object):
         sys.stdout.flush()
 
     def save(self):
-        ckpt_name = os.path.join(self.model_folder, 'model_%d.ckpt' % self.global_epoch)
+        ckpt_name = os.path.join(self.model_folder, f'model_{self.global_epoch}.ckpt')
         self.saver.save(self._session, ckpt_name)
 
-        insn_embed = {}
-        insn_embed['vocab_size'] = self._options.vocab_size
-        insn_embed['embedding_size'] = self._options.emb_dim
-        insn_embed['word2id'] = self._word2id
-        insn_embed['id2word'] = self._id2word
-        insn_embed['num_epochs'] = self._options.epochs_to_train
-        insn_embed['learning_rate'] = self._options.learning_rate
-        insn_embed['num_neg_samples'] = self._options.num_samples
-        insn_embed['batch_size'] = self._options.batch_size
-        insn_embed['window_size'] = self._options.window_size
-        insn_embed['min_count'] = self._options.min_count
-        insn_embed['subsample'] = self._options.subsample
+        insn_embed = {
+            'vocab_size': self._options.vocab_size,
+            'embedding_size': self._options.emb_dim,
+            'word2id': self._word2id,
+            'id2word': self._id2word,
+            'num_epochs': self._options.epochs_to_train,
+            'learning_rate': self._options.learning_rate,
+            'num_neg_samples': self._options.num_samples,
+            'batch_size': self._options.batch_size,
+            'window_size': self._options.window_size,
+            'min_count': self._options.min_count,
+            'subsample': self._options.subsample
+        }
 
         if os.path.exists(self.output_path):
             os.remove(self.output_path)
             
-        pickle.dump(insn_embed, open(self.output_path, 'wb'))
-        print('Saved word embedding network as %s.' % self.output_path)
+        with open(self.output_path, 'wb') as f:
+            pickle.dump(insn_embed, f)
+        print(f'Saved word embedding network as {self.output_path}.')
 
 
 def get_config():
@@ -240,13 +241,11 @@ def get_config():
 
 def main():
     config_info = get_config()
-
-    tf_v1 = tf.compat.v1 if hasattr(tf, 'compat') else tf
     
-    with tf_v1.Graph().as_default(), tf_v1.Session() as session:
-           with tf.device("/cpu:0"):
+    with tf.Graph().as_default(), tf.Session() as session:
+        with tf.device("/cpu:0"):
             my_embed = TrainEmbed(config_info, session)
-            for _ in xrange(my_embed._options.epochs_to_train):
+            for _ in range(my_embed._options.epochs_to_train):
                 my_embed.train()
                 if my_embed.global_epoch % int(config_info['save_window']) == 0:
                     my_embed.save()
