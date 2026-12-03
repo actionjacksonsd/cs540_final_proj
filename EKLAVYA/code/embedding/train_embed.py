@@ -1,250 +1,193 @@
-'''
-train the embedding model in order to get the vectors representing each instructions
-the vectors embed the semantic information of instruction inside
+"""
+Train an Instruction2Vec model to generate semantic vectors for assembly instructions.
+Each instruction is decomposed into [opcode, operand_1, operand_2, ...], embedded
+via Skip-gram Word2Vec, and concatenated into a fixed-length instruction vector.
 
-the input: the output of prep_embed_input (output_path)
-the output: the embedding model and mapping between the integer to vectors
-'''
+Input:  Text file with one tokenized instruction sequence per line, where tokens
+        within an instruction are delimited by '|' (e.g., "mov|eax|ebx add|eax|imm").
+        If spaces separate raw instructions, customize `parse_instruction()`.
+Output: Saved Word2Vec model and a pickle file containing `insn2vec`, `word2id`,
+        `id2word`, and training metadata.
+"""
 
-import os
-import sys
 import argparse
-import tensorflow as tf
-import threading
+import os
 import pickle
-import time
-from tensorflow.models.embedding import gen_word2vec as word2vec
-from six.moves import xrange
-
-class Options(object):
-    def __init__(self):
-        pass
+import re
+import sys
+import numpy as np
+from gensim.models import Word2Vec
 
 
-class TrainEmbed(object):
-    def __init__(self, args, session):
-        self._session = session
-        self._word2id = {}
-        self._id2word = []
-        self.global_epoch=0
-        self.num_threads = int(args['thread_num'])
+def parse_instruction(token, max_components=4):
+    """
+    Decompose a single instruction into [opcode, op1, op2, ...].
+    Supports pipe-delimited tokens ("mov|eax|ebx") or raw assembly ("mov eax, ebx").
+    Pads/truncates to `max_components` so every instruction vector has equal length.
+    """
+    if '|' in token:
+        parts = [p.strip() for p in token.split('|') if p.strip()]
+    else:
+        parts = [p for p in re.split(r'[\s,]+', token.strip()) if p]
+
+    # Pad missing operand slots with <PAD>
+    parts = parts[:max_components]
+    while len(parts) < max_components:
+        parts.append('<PAD>')
+    return parts
+
+
+class InstructionCorpus:
+    """Streams parsed instruction component sequences from disk."""
+
+    def __init__(self, file_path, max_components=4):
+        self.file_path = file_path
+        self.max_components = max_components
+
+    def __iter__(self):
+        with open(self.file_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                instructions = line.strip().split()
+                if not instructions:
+                    continue
+                # Flatten instruction components in sequence order for context window training
+                components = []
+                for insn in instructions:
+                    components.extend(parse_instruction(insn, self.max_components))
+                yield components
+
+    def iter_unique_instructions(self):
+        """Yield unique raw instruction strings in the corpus."""
+        seen = set()
+        with open(self.file_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                for insn in line.strip().split():
+                    if insn not in seen:
+                        seen.add(insn)
+                        yield insn
+
+
+class TrainInstruction2Vec:
+    def __init__(self, args):
+        self.config = args
         self.data_file_path = args['input_path']
-        self.read_config(args)
+        self.max_components = int(args['max_components'])
+        self.component_dim = int(args['component_dim'])
+        self.total_emb_dim = self.max_components * self.component_dim
         self.get_output_path(args)
-        self.build_graph()
-
-
-    def read_config(self, config):
-        self._options = Options()
-        self._options.train_data = config['input_path']
-        self._options.emb_dim = int(config['embedding_size'])
-        self._options.batch_size = int(config['batch_size'])
-        self._options.window_size = int(config['window_size'])
-        self._options.min_count = int(config['min_count'])
-        self._options.subsample = float(config['subsample'])
-        self._options.epochs_to_train = int(config['num_epochs'])
-        self._options.learning_rate = float(config['learning_rate'])
-        self._options.num_samples = int(config['num_neg_samples'])
-
+        self.model = None
 
     def get_output_path(self, config):
-        if os.path.isdir(config['output_dir']):
-            '''embedding mapping path'''
-            cnt = 1
-            self.output_path = os.path.join(config['output_dir'], 'embed_%d.emb' % cnt)
-            while(os.path.exists(self.output_path)):
-                cnt += 1
-                self.output_path = os.path.join(config['output_dir'], 'embed_%d.emb' % cnt)
-            '''folder for saving embedding model'''
-            self.model_folder = os.path.join(config['output_dir'], 'model_%d' % cnt)
-            os.mkdir(self.model_folder)
-        else:
-            error_str = '[ERROR] the output folder does not exist! ... %s' % config['output_dir']
-            sys.exit(error_str)
+        if not os.path.isdir(config['output_dir']):
+            sys.exit(f"[ERROR] The output folder does not exist: {config['output_dir']}")
 
+        cnt = 1
+        self.output_path = os.path.join(config['output_dir'], f'insn2vec_{cnt}.emb')
+        while os.path.exists(self.output_path):
+            cnt += 1
+            self.output_path = os.path.join(config['output_dir'], f'insn2vec_{cnt}.emb')
 
-    def _train_thread_body(self):
-        initial_epoch, = self._session.run([self._epoch])
-        while True:
-            _, epoch = self._session.run([self._train, self._epoch])
-            if epoch != initial_epoch:
-                break
-
-
-    def build_graph(self):
-        """Build the model graph."""
-        opts = self._options
-
-        # The training data. A text file.
-        (words, counts, words_per_epoch, current_epoch, total_words_processed,
-         examples, labels) = word2vec.skipgram(filename=opts.train_data,
-                                               batch_size=opts.batch_size,
-                                               window_size=opts.window_size,
-                                               min_count=opts.min_count,
-                                               subsample=opts.subsample)
-        (opts.vocab_words, opts.vocab_counts,
-         opts.words_per_epoch) = self._session.run([words, counts, words_per_epoch])
-        opts.vocab_size = len(opts.vocab_words)
-        print("Data file: ", opts.train_data)
-        print("Vocab size: ", opts.vocab_size - 1, " + UNK")
-        print("Words per epoch: ", opts.words_per_epoch)
-
-        self._id2word = opts.vocab_words
-        for i, w in enumerate(self._id2word):
-            self._word2id[w] = i
-
-        # Declare all variables we need.
-        # Input words embedding: [vocab_size, emb_dim]
-        w_in = tf.Variable(
-            tf.random_uniform(
-                [opts.vocab_size,
-                 opts.emb_dim], -0.5 / opts.emb_dim, 0.5 / opts.emb_dim),
-            name="w_in")
-
-        # Global step: scalar, i.e., shape [].
-        w_out = tf.Variable(tf.zeros([opts.vocab_size, opts.emb_dim]), name="w_out")
-
-        # Global step: []
-        global_step = tf.Variable(0, name="global_step")
-
-        # Linear learning rate decay.
-        words_to_train = float(opts.words_per_epoch * opts.epochs_to_train)
-        lr = opts.learning_rate * tf.maximum(
-            0.0001,
-            1.0 - tf.cast(total_words_processed, tf.float32) / words_to_train)
-
-        # Training nodes.
-        inc = global_step.assign_add(1)
-        with tf.control_dependencies([inc]):
-            train = word2vec.neg_train(w_in,
-                                       w_out,
-                                       examples,
-                                       labels,
-                                       lr,
-                                       vocab_count=opts.vocab_counts.tolist(),
-                                       num_negative_samples=opts.num_samples)
-
-        self._w_in = w_in
-        self._examples = examples
-        self._labels = labels
-        self._lr = lr
-        self._train = train
-        self.step = global_step
-        self._epoch = current_epoch
-        self._words = total_words_processed
-
-        # Properly initialize all variables.
-        tf.initialize_all_variables().run()
-        self.saver = tf.train.Saver(max_to_keep=100,)
-
+        self.model_folder = os.path.join(config['output_dir'], f'model_{cnt}')
+        os.makedirs(self.model_folder, exist_ok=True)
 
     def train(self):
-        """Train the model."""
-        opts = self._options
+        corpus = InstructionCorpus(self.data_file_path, self.max_components)
 
-        initial_epoch, initial_words = self._session.run([self._epoch, self._words])
+        # Adjust window_size by max_components so context spans neighboring instructions
+        effective_window = int(self.config['window_size']) * self.max_components
 
-        workers = []
-        for _ in xrange(self.num_threads):
-            t = threading.Thread(target=self._train_thread_body)
-            t.start()
-            workers.append(t)
+        self.model = Word2Vec(
+            sentences=corpus,
+            vector_size=self.component_dim,
+            window=effective_window,
+            min_count=int(self.config['min_count']),
+            sg=1,  # 1 = Skip-gram (matches original TF skipgram op)
+            negative=int(self.config['num_neg_samples']),
+            sample=float(self.config['subsample']),
+            alpha=float(self.config['learning_rate']),
+            min_alpha=float(self.config['learning_rate']) * 0.0001,
+            epochs=int(self.config['num_epochs']),
+            workers=int(self.config['thread_num']),
+            batch_words=int(self.config['batch_size']),
+        )
 
-        last_words, last_time = initial_words, time.time()
-        while True:
-            time.sleep(5)  # Reports our progress once a while.
-            (epoch, step, words,
-             lr) = self._session.run([self._epoch, self.step, self._words, self._lr])
-            self.global_epoch = epoch
-            now = time.time()
-            last_words, last_time, rate = words, now, (words - last_words) / (now - last_time)
-            print("Epoch %4d Step %8d: lr = %12.10f words/sec = %8.0f" % (epoch, step, lr, rate))
-            sys.stdout.flush()
-            if epoch != initial_epoch:
-                break
+        # Ensure <PAD> maps to a deterministic zero vector
+        if '<PAD>' in self.model.wv:
+            self.model.wv['<PAD>'] = np.zeros(self.component_dim, dtype=np.float32)
 
-        for t in workers:
-            t.join()
-
+    def get_instruction_vector(self, raw_insn):
+        """Concatenate component embeddings to form the full Instruction2Vec vector."""
+        parts = parse_instruction(raw_insn, self.max_components)
+        zero_vec = np.zeros(self.component_dim, dtype=np.float32)
+        vectors = [
+            self.model.wv[part] if (part != '<PAD>' and part in self.model.wv) else zero_vec
+            for part in parts
+        ]
+        return np.concatenate(vectors, axis=0)
 
     def save(self):
-        # save the model and the corresponding training parameters
-        insn_embed = {}
+        model_path = os.path.join(self.model_folder, 'instruction2vec.model')
+        self.model.save(model_path)
 
-        # with tempfile.NamedTemporaryFile() as temp_file:
-        ckpt_name = os.path.join(self.model_folder, 'model_%d.ckpt' % self.global_epoch)
-        self.saver.save(self._session, ckpt_name)
+        corpus = InstructionCorpus(self.data_file_path, self.max_components)
+        insn2id = {}
+        id2insn = []
+        insn2vec = {}
 
-        insn_embed['vocab_size'] = self._options.vocab_size
-        insn_embed['embedding_size'] = self._options.emb_dim
-        insn_embed['word2id'] = self._word2id
-        insn_embed['id2word'] = self._id2word
-        insn_embed['num_epochs'] = self._options.epochs_to_train
-        insn_embed['learning_rate'] = self._options.learning_rate
-        insn_embed['num_neg_samples'] = self._options.num_samples
-        insn_embed['batch_size'] = self._options.batch_size
-        insn_embed['window_size'] = self._options.window_size
-        insn_embed['min_count'] = self._options.min_count
-        insn_embed['subsample'] = self._options.subsample
+        for idx, insn in enumerate(corpus.iter_unique_instructions()):
+            insn2id[insn] = idx
+            id2insn.append(insn)
+            insn2vec[insn] = self.get_instruction_vector(insn)
 
-        if os.path.exists(self.output_path):
-            os.remove(self.output_path)
-        else:
-            pass
-        pickle.dump(insn_embed, open(self.output_path, 'wb'))
-        print('Saved word embedding network as %s.' % self.output_path)
+        payload = {
+            'vocab_size': len(id2insn),
+            'component_vocab_size': len(self.model.wv),
+            'max_components': self.max_components,
+            'component_dim': self.component_dim,
+            'embedding_size': self.total_emb_dim,
+            'word2id': insn2id,
+            'id2word': id2insn,
+            'insn2vec': insn2vec,
+            'num_epochs': int(self.config['num_epochs']),
+            'learning_rate': float(self.config['learning_rate']),
+            'num_neg_samples': int(self.config['num_neg_samples']),
+            'batch_size': int(self.config['batch_size']),
+            'window_size': int(self.config['window_size']),
+            'min_count': int(self.config['min_count']),
+            'subsample': float(self.config['subsample']),
+        }
+
+        with open(self.output_path, 'wb') as f:
+            pickle.dump(payload, f)
+
+        print(f"Saved Instruction2Vec model to {model_path}")
+        print(f"Saved {len(insn2vec)} instruction vectors (dim={self.total_emb_dim}) to {self.output_path}")
 
 
 def get_config():
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument('-i', '--input_path', dest='input_path', help='The input file for training embedding model', type=str, required=True)
-    parser.add_argument('-o', '--output_dir', dest='output_dir', help='The output folder saving the trained embedding information', type=str, required=False, default='embed_output')
-    parser.add_argument('-tn', '--thread_num', dest='thread_num', help='Number of threads', type=int, required=False, default=40)
-    parser.add_argument('-sw', '--save_window', dest='save_window', help='Saving the trained information every save_window epoch', type=int, required=False, default=5)
-    parser.add_argument('-e', '--embed_dim', dest='embed_dim', help='Dimension of the embedding vector for each instruction', type=int, required=False, default=256)
-    parser.add_argument('-ne', '--num_epochs', dest='num_epochs', help='Number of epochs for training the embedding model', type=int, required=False, default=100)
-    parser.add_argument('-l', '--learning_rate', dest='learning_rate', help='Learning rate', type=float, required=False, default=0.001)
-    parser.add_argument('-nn', '--num_neg_smaples', dest='num_neg_samples', help='Number of negative samples', type=int, required=False, default=25)
-    parser.add_argument('-b', '--batch_size', dest='batch_size', help='Batch size', type=int, required=False, default=512)
-    parser.add_argument('-ws', '--window_size', dest='window_size', help='Window size', type=int, required=False, default=5)
-    parser.add_argument('-mc', '--min_count', dest='min_count', help='Ignoring all words with total frequency lower than this', type=int, required=False, default=1)
-    parser.add_argument('-s', '--subsample', dest='subsample', help='Subsampling threshold', type=float, required=False, default=0.01)
-
-    args = parser.parse_args()
-
-    config_info = {
-        'input_path': args.input_path,
-        'output_dir': args.output_dir,
-        'thread_num': args.thread_num,
-        'save_window': args.save_window,
-        'embedding_size': args.embed_dim,
-        'num_epochs': args.num_epochs,
-        'learning_rate': args.learning_rate,
-        'num_neg_samples': args.num_neg_samples,
-        'batch_size': args.batch_size,
-        'window_size': args.window_size,
-        'min_count': args.min_count,
-        'subsample': args.subsample
-    }
-
-    return config_info
+    parser = argparse.ArgumentParser(description="Train Instruction2Vec embeddings.")
+    parser.add_argument('-i', '--input_path', required=True, type=str, help='Input corpus file')
+    parser.add_argument('-o', '--output_dir', default='embed_output', type=str, help='Output directory')
+    parser.add_argument('-tn', '--thread_num', default=8, type=int, help='Number of worker threads')
+    parser.add_argument('-mc_comp', '--max_components', default=4, type=int,
+                        help='Max slots per instruction (1 opcode + N-1 operands)')
+    parser.add_argument('-cd', '--component_dim', default=64, type=int,
+                        help='Embedding dimension per component (total dim = max_components * component_dim)')
+    parser.add_argument('-ne', '--num_epochs', default=100, type=int, help='Training epochs')
+    parser.add_argument('-l', '--learning_rate', default=0.025, type=float, help='Initial learning rate')
+    parser.add_argument('-nn', '--num_neg_samples', default=25, type=int, help='Negative samples')
+    parser.add_argument('-b', '--batch_size', default=512, type=int, help='Batch size in words')
+    parser.add_argument('-ws', '--window_size', default=5, type=int, help='Instruction context window size')
+    parser.add_argument('-mc', '--min_count', default=1, type=int, help='Minimum component frequency')
+    parser.add_argument('-s', '--subsample', default=0.01, type=float, help='Subsampling threshold')
+    return vars(parser.parse_args())
 
 
 def main():
-    config_info = get_config()
-
-    with tf.Graph().as_default(), tf.Session() as session:
-        with tf.device("/cpu:0"):
-            '''create the training graph for embedding model'''
-            my_embed = TrainEmbed(config_info, session)
-            for _ in xrange(my_embed._options.epochs_to_train):
-                my_embed.train()
-                if my_embed.global_epoch % int(config_info['save_window']) == 0 :
-                    my_embed.save()
-                else:
-                    pass
-            my_embed.save()
+    config = get_config()
+    trainer = TrainInstruction2Vec(config)
+    trainer.train()
+    trainer.save()
 
 
 if __name__ == '__main__':
